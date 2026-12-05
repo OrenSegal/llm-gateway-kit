@@ -1,0 +1,8 @@
+# Commands that prove work is done. Source: .github/workflows/ci.yml.
+# .claude/hooks/fast-gates.sh runs each `fast` before git commit and git push.
+# CI has no lint or format step. The static check is the compiler.
+# CI has no install step. It selects Xcode 16 (sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer).
+stacks:
+  swift:
+    fast: swift build
+    verify: swift test
