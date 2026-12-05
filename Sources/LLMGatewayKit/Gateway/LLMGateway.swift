@@ -48,6 +48,54 @@ public final class LLMGateway: @unchecked Sendable {
         self.auditLogger = auditLogger
     }
 
+    /// The short way in: tiers in order (cheapest first), one daily budget.
+    /// Each provider gets retries with jitter, every attempt gets a timeout,
+    /// and each tier gets its own circuit breaker.
+    ///
+    /// ```swift
+    /// let gateway = LLMGateway(
+    ///     tiers: [AnthropicProvider(model: "claude-haiku-5-5", apiKey: key),
+    ///             OpenAICompatibleProvider(model: "gpt-5.4-mini", apiKey: otherKey)],
+    ///     dailyBudgetUSD: 1.00
+    /// )
+    /// let answer = try await gateway.complete("What should I cook tonight?")
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - anonymousDailyBudgetUSD: Cap for `isAnonymous` calls. Defaults to a tenth of `dailyBudgetUSD`.
+    ///   - hedgeAfter: Seconds before the next tier also starts. `nil` (default) disables hedging.
+    ///   - store: Where spend is kept. Defaults to `UserDefaultsBudgetStore.shared`.
+    public convenience init(
+        tiers providers: [any LLMProvider],
+        dailyBudgetUSD: Double,
+        anonymousDailyBudgetUSD: Double? = nil,
+        retries: RetryPolicy = RetryPolicy(),
+        attemptTimeout: TimeInterval = 30,
+        hedgeAfter: TimeInterval? = nil,
+        semanticCache: SemanticCache? = nil,
+        featureDailyCapsUSD: [String: Double] = [:],
+        store: BudgetStore = UserDefaultsBudgetStore.shared
+    ) {
+        let tiers = providers.map { provider in
+            CascadeTier(provider: retries.maxAttempts > 1 ? provider.retrying(retries) : provider)
+        }
+        self.init(
+            cascade: TieredCascade(tiers: tiers, attemptTimeout: attemptTimeout, hedgeAfter: hedgeAfter),
+            budget: BudgetEnforcer(
+                identifiedDailyCapUSD: dailyBudgetUSD,
+                anonymousDailyCapUSD: anonymousDailyBudgetUSD ?? dailyBudgetUSD / 10,
+                store: store
+            ),
+            semanticCache: semanticCache,
+            featureDailyCapsUSD: featureDailyCapsUSD
+        )
+    }
+
+    /// `complete` for a plain prompt. `feature` becomes the request's `taskType`.
+    public func complete(_ prompt: String, feature: String = "default", isAnonymous: Bool = false) async throws -> LLMResponse {
+        try await complete(LLMRequest(prompt: prompt, taskType: feature), isAnonymous: isAnonymous)
+    }
+
     /// Text completion. Cheapest-first: cache, then budget-gated provider cascade.
     /// A request with an image goes through `completeVision`, because the text
     /// cache can't see the image.

@@ -7,19 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- CI: least-privilege `permissions`, job timeout, `actions/checkout` pinned to a commit sha; Dependabot now tracks GitHub Actions.
+Planned as 0.3.0. See `docs/plan-10x.md`.
 
 ### Added
 
-- `DESIGN.md`: budget reservation, breaker states and cache keys in language-neutral pseudocode.
-- `docs/decisions.md`: five design decisions with the commit and tests behind each.
-- README: a request-flow diagram, and Limitations entries for the missing real provider adapter, the synthetic trace and the absence of production use.
+- `AnthropicProvider` (Messages API, `anthropic-version` 2026-10-21) and `OpenAICompatibleProvider` (Chat Completions; OpenAI, OpenRouter, Ollama, LM Studio, vLLM). Both stream, price cache tokens, and map refusals and vendor errors.
+- `HTTPTransport` and `URLSessionTransport`: the network seam. Works on Linux through FoundationNetworking.
+- `ProviderError`: typed errors with advice per status, and `isRetryable`.
+- `RetryPolicy` and `RetryingProvider` (`provider.retrying()`): backoff with full jitter; obeys `Retry-After`, `retry-after-ms` and HTTP-date values; stops when the server asks for a wait longer than `maxRetryAfter`.
+- `TieredCascade(attemptTimeout:hedgeAfter:fallbackToLowConfidence:clock:)`, `send(onEvent:onCharge:)`, `CascadeEvent`, `ProviderCharge`.
+- `CircuitBreakerCore`, `CircuitBreaker.acquire()` and `releaseProbe(_:)`; `GatewayClock` and `SystemClock`.
+- `LLMPricing` library product: `PricingTable` (with `builtinSources` and a throwing `init(contentsOf:)`), `ModelPrice`, `TokenCounts`.
+- `LLMUsage.cacheReadTokens` and `cacheWriteTokens`; `LLMProvider.cost(of:)` with a default.
+- `LLMRequest.system` and `imageMediaType`.
+- `CostAuditLogger.Entry` carries feature, provider, model id and tokens; `costByFeature()` and `costByModel()`.
+- `BudgetEnforcer.reserve(estimatedCostUSD:scope:capUSD:)` and `LLMGateway(featureDailyCapsUSD:)`.
+- `LLMGateway(tiers:dailyBudgetUSD:...)` and `complete(_:feature:isAnonymous:)`.
+- `LLMGatewayBench` and `GatewayBenchCore`: fault-injection benchmark in virtual time. `TraceRecorder` and `RecordingProvider` record your own trace.
+- `ReadmeExampleTests`: compiles every Swift block in the README.
+- `docs/plan-10x.md`; decisions 6 to 8 in `docs/decisions.md`.
+- `DESIGN.md`: budget reservation, breaker states and cache keys in language-neutral pseudocode; now also retries, hedging and the benchmark model.
+- README: a request-flow diagram, the benchmark table, and Limitations entries.
+
+### Changed
+
+- `LLMGatewayError` has a new case, `attemptTimedOut`, and conforms to `LocalizedError`. An exhaustive `switch` over it needs the new case.
+- `CircuitBreaker.state` is a computed property over `CircuitBreakerCore`.
+- With `hedgeAfter` set, `LLMGateway` holds the sum of the two most expensive tiers' estimates.
+- The system prompt is part of the cache scope.
+- CI: least-privilege `permissions`, job timeout, `actions/checkout` pinned to a commit sha; Dependabot now tracks GitHub Actions.
 
 ### Fixed
 
-- `LLMGateway` reserves each call's estimate at the most expensive tier's price instead of the first tier's. Before, concurrent calls that failed over to a pricier tier could together spend several times the daily cap.
+- PRs #10 to #13, #15 and #16 were shown as merged on 2026-11-12, but their commits were not on `main`. They are back:
+  - `LLMGateway` reserves each call's estimate at the most expensive tier's price instead of the first tier's. Before, concurrent calls that failed over to a pricier tier could together spend several times the daily cap.
+  - A cancelled call is not a provider failure and does not try the next tier.
+  - An empty perceptual hash is a cache miss.
+  - Enforcers share one default `UserDefaultsBudgetStore`; negative, NaN and infinite amounts are rejected.
+  - A text request embeds its prompt once per cache miss.
+- A cancelled half-open probe gave the probe back only after another `recoveryInterval`. It now gives it back at once.
+- Per-feature caps can reserve, so a burst cannot pass them together.
 
 ## [0.2.0] - 2026-11-02
 

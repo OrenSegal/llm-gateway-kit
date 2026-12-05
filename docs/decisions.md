@@ -1,6 +1,6 @@
 # Decisions
 
-Five choices that shape how the kit behaves. Each links the commit and the
+Eight choices that shape how the kit behaves. Each links the commit and the
 tests that hold it in place. The commits record what was decided, not what
 else was weighed: the alternatives below were written on 2026-11-07, and
 "not recorded" marks options nobody wrote about at the time.
@@ -73,7 +73,7 @@ else was weighed: the alternatives below were written on 2026-11-07, and
   question about the same image", "the same prompt in two scopes keeps two
   entries that never cross".
 
-## 4. The kit never talks to a vendor API
+## 4. The kit never talks to a vendor API (replaced by decision 6 in 0.3.0)
 
 - **Context.** The kit's job is cost and reliability around any provider.
 - **Decision.** Everything goes through the `LLMProvider` protocol
@@ -101,3 +101,49 @@ else was weighed: the alternatives below were written on 2026-11-07, and
   traffic or how well a real embedding model catches paraphrases.
 - **Evidence.** 1ef3096 (PR #3). Test: "a scripted 22-request trace: cache
   hits, budget denials, breaker failover".
+
+## 6. Ship two vendor adapters behind the same protocol
+
+- **Context.** Decision 4 left every user to write the HTTP code. The
+  breaker, the retries and the cost then depended on code that no test
+  covered. Written on 2026-12-05.
+- **Decision.** Ship `AnthropicProvider` and `OpenAICompatibleProvider`
+  over an `HTTPTransport` seam, with no new dependency. `LLMProvider` stays
+  the only thing the gateway calls, so a custom adapter still works.
+- **Alternatives.** Depend on a vendor SDK: there is no official Swift SDK
+  for either vendor, and a dependency is a cost for every user. One adapter
+  per vendor: the Chat Completions shape covers OpenAI, OpenRouter, Ollama,
+  LM Studio and vLLM with one type.
+- **Consequences.** The package now has to follow vendor API changes. The
+  adapters have run only against fixtures, not a live API.
+- **Evidence.** Tests: the "Anthropic provider", "OpenAI-compatible
+  provider" and "Retries" suites in `Tests/LLMGatewayKitTests/ProviderTests.swift`.
+
+## 7. Measure reliability with a virtual-time model that shares the library's state machines
+
+- **Context.** Decision 5 had counts, not measurements. A benchmark with
+  real sleeps is slow and gives different numbers on each run.
+- **Decision.** A discrete-event model of the cascade replays a trace in
+  virtual time. It calls the library's `CircuitBreakerCore` and
+  `RetryPolicy`, so those decisions are the shipped code. Equivalence tests
+  run the same scripts through the real `TieredCascade`.
+- **Alternatives.** Run the real cascade with scaled sleeps: timing noise
+  changes hedge results between runs. A virtual clock under the real async
+  code: needs a scheduler that knows when every task is idle.
+- **Consequences.** The control flow of the model is a second copy of
+  `TieredCascade.send`. The equivalence tests must grow when `send` changes.
+- **Evidence.** `Sources/GatewayBenchCore/Simulator.swift`; tests in
+  `Tests/LLMGatewayKitTests/BenchTests.swift`.
+
+## 8. Hedging and low-confidence fallback are off by default
+
+- **Context.** Hedging can pay for two calls. A low-confidence answer
+  exists because a confidence floor rejected it.
+- **Decision.** `hedgeAfter` and `fallbackToLowConfidence` default to off.
+  With hedging on, the budget hold covers the two most expensive tiers.
+- **Alternatives.** Hedge by default: in the benchmark it adds 13% to
+  recorded cost for config 5 against config 4 ($1.2463 against $1.1031).
+- **Consequences.** The p99 gain of hedging needs one line of setup.
+- **Evidence.** Tests: "with hedging on, the hold covers the two most
+  expensive tiers", "by default a paid low-confidence answer is dropped
+  when the next tier fails".

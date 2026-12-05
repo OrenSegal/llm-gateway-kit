@@ -2,224 +2,203 @@
 
 [![CI](https://github.com/OrenSegal/llm-gateway-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/OrenSegal/llm-gateway-kit/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-black)](LICENSE) [![Swift](https://img.shields.io/badge/swift-5.10%2B-orange)](Package.swift)
 
-A Swift package that sits between an app and its LLM providers and handles cost and reliability. Its patterns come from the LLM gateway in Shelfie, my kitchen-inventory iOS app (pre-launch). Shelfie runs its own server-side gateway and does not use this package.
+A Swift package that puts cost and reliability policy inside your app, between your code and the LLM providers. It needs no gateway server and adds no network hop. It uses Foundation only and has no dependencies.
 
-- **Caching.** `SemanticCache` answers a reworded prompt from an earlier response when the embeddings are close enough; `VisionCache` does the same for images by perceptual hash. A hit makes no provider call. A text hit still costs one call to your `EmbeddingProvider`, which the kit does not count against the budget.
-- **Circuit breaker.** Each provider gets a breaker that opens after 5 straight failures (configurable), and `TieredCascade` sends traffic to the next provider instead of retrying a dead one.
-- **Spend limits.** `BudgetEnforcer` reserves each call's estimated cost against a daily USD cap before the call goes out, with separate caps for signed-in and anonymous callers, and refuses the call if that would cross the cap.
-
-Run the demo (macOS with Xcode, no API keys, mock providers):
+**Measured result.** In a replayed 30-minute incident trace (n = 1,860 requests), a single provider answered 72.8% of requests within 5 s. The kit's cascade with breakers and hedging answered 99.3% within 5 s. It cost $0.67 per 1,000 answers, against $0.19 for the single provider. The trace is synthetic; see [Benchmark](#benchmark).
 
 ```bash
-git clone https://github.com/OrenSegal/llm-gateway-kit.git
-cd llm-gateway-kit
-make run
+swift run -c release LLMGatewayBench
 ```
 
-```text
-First call (cache miss, hits the cheap-fast-model tier):
-  -> [cheap-fast-model] response to: reset my password (source model: cheap-fast-model)
+## What it does
 
-Second call, a paraphrase (cache hit, zero spend):
-  -> [cheap-fast-model] response to: reset my password (source model: cache)
+- **Real providers.** `AnthropicProvider` (Messages API) and `OpenAICompatibleProvider` (Chat Completions: OpenAI, OpenRouter, Ollama, LM Studio, vLLM). Both stream, price cache tokens, and turn vendor errors into typed errors that tell you what to do.
+- **Retries that respect the server.** Exponential backoff with full jitter. The retry obeys `Retry-After`. If the server asks for a long wait, the retry stops and the cascade moves to the next provider.
+- **Cascade, breaker, hedge, timeout.** `TieredCascade` tries providers in order. Each provider has its own circuit breaker. `attemptTimeout` fails a stalled call. `hedgeAfter` starts the next provider when the current one is slow, and keeps the first answer.
+- **Budgets that hold under concurrency.** `BudgetEnforcer` reserves the estimated cost before each call, in one atomic step. It has daily caps for signed-in callers, for anonymous callers and for each feature.
+- **Cost per feature.** `CostAuditLogger` records feature, provider, model and tokens for each paid call. `costByFeature()` gives the totals. Prices come from `LLMPricing`, a table with a source and a date for each vendor.
+- **Caching.** `SemanticCache` answers a reworded prompt from an earlier answer. `VisionCache` does the same for images by perceptual hash.
 
-Third call, unrelated prompt (cache miss again):
-  -> [cheap-fast-model] response to: what's the weather today (source model: cheap-fast-model)
+## Quickstart
 
-Audit log: 3 calls, 1 served from cache, 2 hit a paid provider.
+Add the package. Version 0.3.0 is not tagged yet; until it is, use `branch: "main"` after this work merges.
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/OrenSegal/llm-gateway-kit.git", from: "0.3.0")
+]
 ```
+
+Make a gateway and send a prompt:
+
+```swift
+import LLMGatewayKit
+
+let gateway = LLMGateway(
+    tiers: [
+        AnthropicProvider(model: "claude-haiku-5-5", apiKey: anthropicKey),
+        OpenAICompatibleProvider(model: "gpt-5.4-mini", apiKey: openAIKey),
+    ],
+    dailyBudgetUSD: 1.00
+)
+let answer = try await gateway.complete("What should I cook tonight?", feature: "recipes")
+print(answer.text)
+```
+
+This one call gives each provider 3 attempts with jitter, a 30 s timeout per attempt, and its own breaker. It also sets a $1.00 daily cap ($0.10 for anonymous callers).
+
+> **Do not ship a vendor API key inside an app.** Set `baseURL` to your own proxy that adds the key, and do not set `apiKey`. A provider with no key that points at the vendor's own host stops before it sends a request (`ProviderError.missingAPIKey`).
+
+### Full control
+
+```swift
+let cascade = TieredCascade(
+    tiers: [
+        CascadeTier(provider: AnthropicProvider(model: "claude-haiku-5-5", apiKey: anthropicKey).retrying()),
+        CascadeTier(provider: OpenAICompatibleProvider(model: "gpt-5.4-mini", apiKey: openAIKey).retrying()),
+    ],
+    attemptTimeout: 10,
+    hedgeAfter: 2
+)
+let logger = CostAuditLogger()
+let gateway = LLMGateway(
+    cascade: cascade,
+    budget: BudgetEnforcer(identifiedDailyCapUSD: 5, anonymousDailyCapUSD: 0.50),
+    auditLogger: logger,
+    featureDailyCapsUSD: ["vision": 1.00]
+)
+_ = try await gateway.complete(LLMRequest(prompt: "Name this dish", taskType: "chat"))
+print(await logger.costByFeature())
+```
+
+`ReadmeExampleTests` compiles every Swift block in this README. If you change a block, change the test file too.
 
 ## How a request flows
 
 ```mermaid
-flowchart LR
-    App[your app] --> GW[LLMGateway]
-    GW --> SC[SemanticCache / VisionCache]
-    SC --> EP[EmbeddingProvider / PerceptualHasher<br/>you implement]
-    GW --> G[LLMGate chain<br/>your pre-flight checks]
-    GW --> B[BudgetEnforcer]
-    B --> BS[BudgetStore<br/>UserDefaults or yours]
-    GW --> TC[TieredCascade]
-    TC --> CB[CircuitBreaker<br/>one per tier]
-    TC --> P[LLMProvider<br/>you implement]
-    GW --> L[CostAuditLogger]
+flowchart TD
+    A[App calls complete] --> B{Cache hit?}
+    B -- yes --> R[Return the cached answer. No spend.]
+    B -- no --> C{Gate chain allows?}
+    C -- no --> X[Throw gateDenied]
+    C -- yes --> D{Reserve the estimate<br/>against the daily cap<br/>and the feature cap}
+    D -- no room --> X
+    D -- reserved --> E{Breaker of tier 1<br/>allows a call?}
+    E -- no --> G
+    E -- yes --> F[Call tier 1<br/>with retries and a timeout]
+    F -- slower than hedgeAfter --> H[Also call tier 2.<br/>Keep the first answer.]
+    F -- answer --> S[Record the cost.<br/>Release the hold.<br/>Store in the cache.]
+    H --> S
+    F -- error or timeout --> G[Try the next tier]
+    G -- no tier left --> Y[Release the hold.<br/>Throw the last error.]
+    G --> E
 ```
 
-A cache hit returns before the budget or any provider is touched. On a miss the gateway runs the gate chain, reserves the estimate, sends through the cascade and records each paid call. Pseudocode for each step is in [DESIGN.md](DESIGN.md).
+A cache hit returns before the budget or a provider is used. On a miss, the gateway runs the gate chain and reserves the estimate. Then it sends the request through the cascade and records each paid call. [DESIGN.md](DESIGN.md) gives the pseudocode for each step.
+
+## Benchmark
+
+`LLMGatewayBench` replays a latency and error trace through five gateway setups. It runs in virtual time, so a 30-minute trace takes less than one second, and the same seeds give the same numbers. The model uses the library's own breaker state machine (`CircuitBreakerCore`) and `RetryPolicy`. `BenchEquivalenceTests` runs scripted scenarios through the real `TieredCascade` and through the model, and checks that the same provider answers each request.
+
+The built-in trace is synthetic. All of its parameters are in [`Sources/GatewayBenchCore/Scenario.swift`](Sources/GatewayBenchCore/Scenario.swift):
+
+- Primary (`claude-haiku-5-5` prices): median latency 0.8 s, 1.5% random errors. It has a 4-minute outage (529), 3 minutes of rate limits (429 with `Retry-After` of 1 to 8 s), and a 5-minute brownout (4x latency, and 15% of calls hang).
+- Backup (`gpt-5.4-mini` prices): median latency 1.1 s, 0.8% errors, and one 1-minute blip during the brownout.
+- 600 input and 250 output tokens for each call. Poisson arrivals at 1 request per second.
+
+Result of `swift run -c release LLMGatewayBench` (n = 1,860 requests, arrival seed 7, trace seed 2026):
+
+| Config | Answered | Answered in ≤ 5 s | p50 (s) | p95 (s) | p99 (s) | Calls/req | $ per 1k answers |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1. primary only | 74.6% | 72.8% | 0.87 | 4.13 | 6.13 | 1.00 | $0.185 |
+| 2. primary + retries | 80.8% | 75.5% | 0.93 | 5.57 | 9.74 | 1.39 | $0.185 |
+| 3. cascade, no breaker | 99.8% | 94.4% | 1.03 | 5.15 | 11.54 | 1.26 | $0.538 |
+| 4. cascade + breaker | 99.6% | 94.2% | 1.00 | 5.15 | 11.54 | 1.07 | $0.595 |
+| 5. cascade + breaker + hedge | 99.6% | 99.3% | 1.00 | 3.18 | 4.15 | 1.20 | $0.673 |
+
+Latency percentiles are over answered requests only. The full output also gives total cost, and a worst-case cost that charges each cancelled hedge call as if the vendor bills it. For config 5, the worst case is $1.47 against $1.25 recorded.
+
+What the numbers show, for this trace:
+
+- The cascade gives the most gain. A second provider takes the answer rate from 74.6% to 99.8%.
+- Retries alone help a little (74.6% to 80.8%) and make the tail slower.
+- Hedging fixes the tail. p99 goes from 11.54 s to 4.15 s, because a hung call no longer waits for its 10 s timeout.
+- The breaker cuts calls per request from 1.26 to 1.07. In this trace it does not improve the answer rate or the latency. The brownout fails too few calls in a row to open it.
+- Reliability costs money. The backup is about 8.5 times the primary's price, so each answer it gives costs more.
+
+One trace is one draw. `swift run -c release LLMGatewayBench --seeds 20` repeats the run on 20 generated traces (35,980 requests in total). "Answered within 5 s" was 72.6% to 75.9% for the primary only, and 98.8% to 99.6% for config 5.
+
+### Measure your own traffic
+
+Record the latency and status of each real call (no prompt text is recorded), then replay the file:
+
+```swift
+let recorder = TraceRecorder()
+let haiku = RecordingProvider(AnthropicProvider(model: "claude-haiku-5-5", apiKey: anthropicKey), recorder: recorder)
+_ = try await haiku.send(LLMRequest(prompt: "ping"))
+try await recorder.csv().write(toFile: "my-trace.csv", atomically: true, encoding: .utf8)
+```
+
+```bash
+swift run -c release LLMGatewayBench --trace my-trace.csv \
+  --primary anthropic:claude-haiku-5-5 --backup openai:gpt-5.4-mini
+```
+
+The file format is `t_ms,provider,latency_ms,status,retry_after_s`. A status of 0 means the call did not complete.
 
 ## Results on a scripted trace
 
-`Tests/LLMGatewayKitTests/TraceReplayTests.swift` replays 22 requests through one `LLMGateway` and asserts every count below, so CI fails if the behavior changes. The traffic is synthetic and the providers are mocks priced at $0.01 (cheap) and $0.05 (backup) per call. It shows what each mechanism does. It is not a measurement of savings on real traffic.
+`Tests/LLMGatewayKitTests/TraceReplayTests.swift` replays 22 requests through one `LLMGateway`, and checks each count below. The providers are mocks at $0.01 (cheap) and $0.05 (backup) per call. The test shows that each mechanism works. It does not measure savings.
 
 | Phase | Requests | What happened |
 |---|---|---|
 | Cache | 4 new questions, then 6 rewordings of them | 4 paid calls, 6 served from the semantic cache |
 | Spend limit | 5 anonymous questions, $0.075/day anonymous cap, each holding $0.05 (the backup's price) while in flight | 3 served, 2 refused with `dailyBudgetExceeded` before reaching a provider |
-| Outage | Cheap provider down, 7 new questions | All 7 served by the backup; the cheap provider was tried 5 times, then its breaker opened and it was skipped |
+| Outage | Cheap provider down, 7 new questions | All 7 served by the backup. The cheap provider was tried 5 times, then its breaker opened and it was skipped |
 
-Of 22 requests, 14 were answered by a paid provider, 6 by the cache, and 2 were refused. Run it with `make test`. The trace uses a toy one-hot embedding, so "reworded" here means sharing a keyword; it does not measure real paraphrase quality.
+The trace uses a toy one-hot embedding, so "reworded" means "has the same keyword". It does not measure the paraphrase quality of a real embedding model.
 
-Not a Swift reader? [DESIGN.md](DESIGN.md) describes the budget reservation, breaker states and cache keys in pseudocode. [docs/decisions.md](docs/decisions.md) records five design decisions, including the v0.1.0 budget race the reservation fixes.
+## Design
 
-LLM Gateway Kit has no opinion about your auth, your paywall or your UI. Bring your own provider adapter; the kit handles cost and reliability.
+- [DESIGN.md](DESIGN.md): the budget reservation, the breaker states, the cache keys and the hedge race, in pseudocode.
+- [docs/decisions.md](docs/decisions.md): design decisions, with the commit and the tests for each.
+- [docs/plan-10x.md](docs/plan-10x.md): what changed in 0.3.0 and why, how the kit compares with server-side gateways, and the plan for the shared price table.
 
-## The three pillars
+The patterns come from the LLM gateway in Shelfie, my kitchen-inventory iOS app (pre-launch). Shelfie runs its own server-side gateway and does not use this package. One lesson from it: an image cache keyed on a composite of several photos almost never hits. `VisionCache` pays off only when the same image really comes back. Check that on your traffic before you turn it on.
 
-### 1. Semantic + vision response caching
+## Build and test
 
-A plain exact-match cache only helps when a user sends the literal same
-string twice. Many requests are paraphrases, like "what should I use
-up soon" vs. "what's expiring in my pantry", that an exact-match cache
-always misses.
-
-`SemanticCache` embeds each prompt and serves a cached response for any
-prompt whose embedding clears a cosine-similarity threshold, so paraphrased
-requests hit the cache too. `VisionCache` does the same thing for image
-calls using perceptual image hashing (Hamming distance) instead of text
-embeddings.
-
-Both are pluggable: you supply your own `EmbeddingProvider` and
-`PerceptualHasher` implementations, so the cache works with whatever
-embedding model or hashing algorithm you already use.
-
-### 2. Tiered circuit breakers
-
-`CircuitBreaker` is a standard closed → open → half-open breaker per
-provider. `TieredCascade` chains providers into an ordered fallback list,
-typically a cheap/fast primary and a stronger/pricier backup, and escalates
-to the next tier when:
-
-- the current tier's breaker is open (provider is down/degraded), or
-- the call itself throws, or
-- the response comes back with a confidence score below that tier's floor
-  (a *quality* escalation, not just a *failure* escalation)
-
-A call that resolves on the cheap tier costs the cheap tier's price; only
-calls that fail or come back below the floor escalate. How many calls
-escalate depends on your traffic and is not measured here.
-
-### 3. Budget enforcement
-
-`BudgetEnforcer` is a **pre-flight** check, not a post-hoc dashboard. Each
-call reserves its estimated cost against a daily USD cap in one atomic step
-before the request goes out, then records what it really cost and gives the
-reservation back, on failure too. Calls that start together count against
-each other, so a runaway loop, a burst or an abusive/anonymous session gets
-refused at the cap. Estimates are rough, so a call can cost more than it
-reserved (see Limitations). Ships with:
-
-- separate daily caps for identified vs. anonymous callers (anonymous
-  traffic typically needs a much smaller ceiling than authenticated users)
-- arbitrary per-scope envelopes (e.g. a smaller sub-budget just for vision
-  calls, or per feature/task type)
-- a pluggable `BudgetStore` (`UserDefaults` by default; swap in a
-  server-backed store if spend needs to be authoritative across devices, and
-  make its `reserve` atomic there too)
-
-All three pillars compose through `LLMGate`/`CompositeLLMGate`, a
-short-circuiting chain of pre-flight checks (budget, circuit state, your own
-kill switches/entitlement checks) that keeps the "should this call even
-happen" logic in one place instead of scattered across call sites. `LLMGateway`
-enforces the budget it is given whether or not the chain includes `BudgetGate`.
-
-## Where this came from
-
-These patterns come from Shelfie, an iOS app, pre-launch. Its own
-server-side gateway (not this package) has a semantic cache, a circuit
-breaker and daily spend caps; the app's AI client also keeps a breaker and a
-cost cap. One lesson from it: an image cache keyed on a composite of several
-photos almost never hits, because two captures of the same scene rarely
-produce the same composite. `VisionCache` here only pays off when the same
-image really recurs; check that on your traffic before turning it on.
-There is no published cost benchmark for this kit. How much it saves depends on how often
-your traffic repeats itself and which provider(s) you're calling.
-
-## Install
-
-Swift Package Manager, via Xcode (File → Add Package Dependencies) or in
-`Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/OrenSegal/llm-gateway-kit.git", from: "0.2.0")
-]
+```bash
+swift build
+swift test
+swift run LLMGatewayKitDemo   # mock providers, no keys
 ```
 
-## Quickstart
+The package builds on macOS and on Linux. On Linux, streaming reads the full body before the first event, because Foundation on Linux has no `URLSession.bytes`.
 
-```swift
-import LLMGatewayKit
-
-// 1. Implement LLMProvider once per vendor you call (OpenAI, Anthropic,
-//    Gemini, a self-hosted model...). LLMGatewayKit never talks to a vendor
-//    API directly, only ever through this protocol.
-struct MyProvider: LLMProvider {
-    let identifier = "my-provider"
-
-    func estimatedCostUSD(inputTokens: Int, outputTokens: Int) -> Double {
-        Double(inputTokens) * 0.0000003 + Double(outputTokens) * 0.0000006
-    }
-
-    func send(_ request: LLMRequest) async throws -> LLMResponse {
-        // Call your vendor's SDK/REST API here and map the result.
-        LLMResponse(text: "...", usage: LLMUsage(inputTokens: 120, outputTokens: 40), modelID: identifier)
-    }
-}
-
-// 2. Wire a tiered cascade: a cheap primary and (optionally) a stronger backup.
-let cascade = TieredCascade(tiers: [
-    CascadeTier(provider: MyProvider(), confidenceFloor: 0.8),
-    // CascadeTier(provider: MyStrongerBackupProvider()),
-])
-
-// 3. Set a daily budget cap.
-let budget = BudgetEnforcer(identifiedDailyCapUSD: 5.0, anonymousDailyCapUSD: 0.50)
-
-// 4. (Optional) Add semantic caching: implement EmbeddingProvider once.
-let cache = SemanticCache(embeddingProvider: MyEmbeddingProvider())
-
-// 5. Put it together.
-let gateway = LLMGateway(cascade: cascade, budget: budget, semanticCache: cache)
-
-let response = try await gateway.complete(
-    LLMRequest(prompt: "what should I use up soon"),
-    isAnonymous: false
-)
-print(response.text)
-```
-
-See `Sources/LLMGatewayKitDemo/main.swift` for the complete, runnable example
-(`make run`, or `swift run LLMGatewayKitDemo`) using mock providers so you can see the
-cache-hit/circuit-breaker/budget behavior without any real API keys.
-
-If your machine has `swiftly` installed and `swift build` fails at the link
-step with `ld: unknown option: -no_warn_duplicate_libraries`, a standalone
-swiftly toolchain is shadowing Xcode's own toolchain in `$PATH`. Use
-`make build` / `make test` / `make run` (or `xcrun swift build` directly) to
-force Xcode's toolchain instead.
+If `swift build` fails at the link step with `ld: unknown option: -no_warn_duplicate_libraries`, a `swiftly` toolchain is before Xcode's toolchain in `$PATH`. Use `make build`, `make test` and `make run`. They run `xcrun swift`.
 
 ## Limitations
 
-- **No real provider adapter ships, and none has been run here.** The package has no networking code; every test and the demo use mock providers. Cost accuracy and failure handling against a real vendor depend on the `LLMProvider` you write.
-- **The trace is synthetic.** The 22-request replay uses scripted traffic, mock prices and a toy one-hot embedding. It shows that each mechanism fires; it measures neither savings on real traffic nor paraphrase recall of a real embedding model.
-- **No production use.** Shelfie, where these patterns come from, runs its own server-side gateway and does not import this package. I don't know of any app that does.
-- **Spend can pass the cap by the error in the estimate.** A call reserves a rough estimate priced at the most expensive tier's rate, so a call that fails over to another tier stays inside its reservation. Text requests count input tokens as characters divided by 4 and assume 256 output tokens when `maxOutputTokens` is unset; vision requests assume a flat 1,300 input tokens and 400 output tokens. A call that pays for a low-confidence answer and then escalates pays for both tiers, and a call can use more tokens than estimated; either costs more than it reserved, and each call in flight can pass the cap by that difference. Calls after that are refused. A cap smaller than the most expensive tier's estimate refuses every call.
-- **The default budget store is client-side.** `UserDefaultsBudgetStore` is per device. On iOS it resets when the app is deleted; on macOS the preferences can survive a reinstall. Treat it as a guard against runaway loops, not as billing enforcement; use a server-backed `BudgetStore` for that. Days roll over at midnight UTC.
-- **Reservations are only atomic inside one store.** The built-in stores hold them in memory, so separate store instances, processes and devices don't see each other's. Enforcers created without a `store` argument share `UserDefaultsBudgetStore.shared`; if you create your own `UserDefaultsBudgetStore`, create one and pass it to every enforcer. A server-backed store has to make `reserve` atomic itself, and needs its own expiry for holds left by a client that died mid-call.
-- **Scoped envelopes don't reserve.** `canSpend(estimatedCostUSD:scope:capUSD:)` is check-then-record, so calls that start together can all pass it and overshoot a scoped cap by the cost of the calls in flight.
-- **A provider call that throws records nothing.** There is no usage to price, so if a vendor bills for a failed call, that cost isn't counted. Recorded cost is whatever your provider's `estimatedCostUSD` computes from the usage it reports.
-- **Caches are in memory, unbounded and scanned linearly.** Nothing persists across launches, there is no size cap, and expired entries are never served but still take memory until you call `evictExpired()`. A lookup can compare against every entry (`SemanticCache` always does; `VisionCache` stops at the first match), so lookups slow down as the cache grows.
-- **Embedding calls are not budgeted, and identical concurrent requests are not coalesced.** Every text request embeds its prompt once, hit or miss; if your embedding model is a paid API, that cost is outside the daily cap. Requests for the same prompt that start together all miss and are all sent to a provider; only later ones hit.
-- **Cache keys have limits.** `LLMGateway` separates cached answers by task type, `maxOutputTokens` and the list of tiers in the cascade. It doesn't know which tier answered, so an answer from a backup tier is reused for that whole cascade. The vision cache compares prompts as exact text, so a reworded question about the same image is a paid call. If you call `SemanticCache` directly, pass your own `scope`. The 0.92 similarity default is a starting point with no published tuning data behind it; measure it on your own traffic.
-- **A `recoveryInterval` of 0 removes the probe limit.** The half-open timeout equals `recoveryInterval`, so at 0 every caller counts as replacing a timed-out probe.
+- **The adapters have not run against a live API.** Fixture tests check the request and response shapes from each vendor's documentation. No test uses a real key.
+- **The benchmark trace is synthetic.** The numbers show what each mechanism does under that trace. They do not predict your traffic. Record a trace with `RecordingProvider` to measure your own.
+- **The benchmark is a model of the cascade.** It shares the breaker and retry code with the library, and equivalence tests compare it with the real cascade. It does not model the cache, the budget, or concurrency inside one provider.
+- **No production use.** Shelfie does not import this package. I do not know of an app that does.
+- **Spend can pass the cap by the error in the estimate.** A call reserves an estimate at the price of the most expensive tier (the two most expensive with hedging on). Text requests count input tokens as characters divided by 4, and 256 output tokens when `maxOutputTokens` is not set. Vision requests count 1,300 input and 400 output tokens. A call that pays for a low-confidence answer and then escalates pays for two tiers. A call can also use more tokens than estimated. Each call in flight can pass the cap by that difference. Calls after that are refused. A cap smaller than one estimate refuses every call.
+- **A cancelled or failed call records nothing.** There is no usage to price. A vendor can still bill a hedge call that lost, or a call that timed out. The benchmark's worst-case column shows that amount.
+- **The default budget store is on the device.** `UserDefaultsBudgetStore` is per device. On iOS it resets when the app is deleted. Use it to stop runaway loops, not for billing. For billing, use a server-backed `BudgetStore`. Days roll over at midnight UTC.
+- **Reservations are atomic only inside one store.** Enforcers made without a `store` argument share `UserDefaultsBudgetStore.shared`. A server-backed store must make `reserve` atomic itself, and must expire holds from a client that stopped during a call.
+- **The older scoped `canSpend` does not reserve.** Use `featureDailyCapsUSD` or `reserve(estimatedCostUSD:scope:capUSD:)`.
+- **Caches are in memory, have no size limit, and are scanned in full.** Nothing persists across launches. Expired entries use memory until you call `evictExpired()`.
+- **Embedding calls are not budgeted, and identical requests that start together are not merged.** Every text request embeds its prompt once.
+- **Cache keys have limits.** `LLMGateway` separates cached answers by task type, `maxOutputTokens`, system prompt and the list of tiers. An answer from a backup tier is used again for the whole cascade. The 0.92 similarity default has no published tuning data; measure it on your traffic.
+- **A `recoveryInterval` of 0 removes the probe limit.**
 
 ## What this is not
 
-- Not an auth or paywall solution. Bring your own (RevenueCat,
-  StoreKit, your backend, whatever you already use).
+- Not an auth or paywall solution. Use your own (RevenueCat, StoreKit, your backend).
 - Not a chat UI kit. It has no SwiftUI views.
-- Not tied to any single LLM vendor. The `LLMProvider` protocol is the
-  only thing it depends on, and you implement it.
+- Not tied to one vendor. Implement `LLMProvider` for any other API.
 
 ## License
 

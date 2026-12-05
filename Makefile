@@ -4,7 +4,7 @@
 # the final link step. `xcrun swift` forces Xcode's own consistent
 # toolchain+linker pairing regardless of $PATH order.
 
-.PHONY: build test run
+.PHONY: build test run bench
 
 build:
 	xcrun swift build
@@ -14,3 +14,6 @@ test:
 
 run:
 	xcrun swift run LLMGatewayKitDemo
+
+bench:
+	xcrun swift run -c release LLMGatewayBench
