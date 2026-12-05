@@ -19,6 +19,9 @@ let package = Package(
             dependencies: ["LLMPricing"],
             path: "Sources/LLMGatewayKit"
         ),
+        // Fault-injection benchmark: a virtual-time model of the cascade, and its CLI.
+        .target(name: "GatewayBenchCore", dependencies: ["LLMGatewayKit"], path: "Sources/GatewayBenchCore"),
+        .executableTarget(name: "LLMGatewayBench", dependencies: ["GatewayBenchCore"], path: "Sources/LLMGatewayBench"),
         .executableTarget(
             name: "LLMGatewayKitDemo",
             dependencies: ["LLMGatewayKit"],
@@ -26,7 +29,7 @@ let package = Package(
         ),
         .testTarget(
             name: "LLMGatewayKitTests",
-            dependencies: ["LLMGatewayKit"],
+            dependencies: ["LLMGatewayKit", "GatewayBenchCore"],
             path: "Tests/LLMGatewayKitTests"
         ),
     ]
