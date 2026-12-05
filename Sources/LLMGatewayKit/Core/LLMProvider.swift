@@ -75,4 +75,23 @@ public enum LLMGatewayError: Error, Sendable, Equatable {
     case budgetExceeded(scope: String)
     case allProvidersFailed
     case gateDenied(reason: String)
+    /// One provider call ran past `TieredCascade.attemptTimeout`.
+    case attemptTimedOut(provider: String, seconds: TimeInterval)
+}
+
+extension LLMGatewayError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .circuitOpen(let provider):
+            return "The circuit breaker for \"\(provider)\" is open after repeated failures, so the call was not sent. It allows one test call after its recovery interval."
+        case .budgetExceeded(let scope):
+            return "The daily budget for \"\(scope)\" is spent, so the call was not sent."
+        case .allProvidersFailed:
+            return "Every provider tier answered below its confidence floor. Lower a floor, add a tier, or set fallbackToLowConfidence."
+        case .gateDenied(let reason):
+            return "A pre-flight gate refused the call: \(reason)."
+        case .attemptTimedOut(let provider, let seconds):
+            return "\"\(provider)\" did not answer within \(seconds) s, so the call counted as a failure."
+        }
+    }
 }
