@@ -20,12 +20,27 @@ public actor CostAuditLogger {
         public let source: LLMResponseSource
         public let costUSD: Double
         public let timestamp: Date
+        /// The request's `taskType`: the feature that spent the money.
+        public let feature: String?
+        /// The provider and model that answered. `nil` for cache hits.
+        public let provider: String?
+        public let modelID: String?
+        public let inputTokens: Int
+        public let outputTokens: Int
 
-        public init(id: String = UUID().uuidString, source: LLMResponseSource, costUSD: Double, timestamp: Date = Date()) {
+        public init(
+            id: String = UUID().uuidString, source: LLMResponseSource, costUSD: Double, timestamp: Date = Date(),
+            feature: String? = nil, provider: String? = nil, modelID: String? = nil, inputTokens: Int = 0, outputTokens: Int = 0
+        ) {
             self.id = id
             self.source = source
             self.costUSD = costUSD
             self.timestamp = timestamp
+            self.feature = feature
+            self.provider = provider
+            self.modelID = modelID
+            self.inputTokens = inputTokens
+            self.outputTokens = outputTokens
         }
     }
 
@@ -37,9 +52,27 @@ public actor CostAuditLogger {
     }
 
     public func log(source: LLMResponseSource, costUSD: Double) {
-        pending.append(Entry(source: source, costUSD: costUSD))
+        log(Entry(source: source, costUSD: costUSD))
+    }
+
+    public func log(_ entry: Entry) {
+        pending.append(entry)
         if pending.count > maxEntries {
             pending.removeFirst()
+        }
+    }
+
+    /// Spend per feature (`LLMRequest.taskType`) since the buffer was last
+    /// drained. Entries with no feature are grouped under "unattributed".
+    public func costByFeature() -> [String: Double] {
+        pending.reduce(into: [:]) { $0[$1.feature ?? "unattributed", default: 0] += $1.costUSD }
+    }
+
+    /// Spend per model id since the buffer was last drained.
+    public func costByModel() -> [String: Double] {
+        pending.reduce(into: [:]) { totals, entry in
+            guard let model = entry.modelID else { return }
+            totals[model, default: 0] += entry.costUSD
         }
     }
 

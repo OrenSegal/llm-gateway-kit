@@ -13,8 +13,9 @@ import Foundation
 /// in users get a bigger budget than anonymous/trial traffic") and a general
 /// per-scope cap for anything else (per feature, per task type, per org).
 ///
-/// Scoped caps are check-then-record with no reservation, so calls that start
-/// together can all pass a scoped `canSpend`.
+/// Scoped caps can reserve too (`reserve(estimatedCostUSD:scope:capUSD:)`).
+/// The older scoped `canSpend` is check-then-record, so calls that start
+/// together can all pass it.
 public actor BudgetEnforcer {
     /// A hold on part of a daily cap, returned by `reserve`. It remembers its
     /// day, so a call that crosses midnight UTC releases the right one.
@@ -102,6 +103,16 @@ public actor BudgetEnforcer {
     public func canSpend(estimatedCostUSD: Double, scope: String, capUSD: Double) async -> Bool {
         let used = await store.spend(forKey: scopedKey(scope))
         return (used + estimatedCostUSD) <= capUSD
+    }
+
+    /// Atomically holds `estimatedCostUSD` against a per-scope daily cap, or
+    /// returns `nil` if that would cross it. Same contract as the
+    /// identified/anonymous `reserve`: record the real cost, then `release`.
+    public func reserve(estimatedCostUSD: Double, scope: String, capUSD: Double) async -> Reservation? {
+        guard Self.isValid(estimatedCostUSD) else { return nil }
+        let key = scopedKey(scope)
+        guard await store.reserve(estimatedCostUSD, capUSD: capUSD, forKey: key) else { return nil }
+        return Reservation(key: key, amountUSD: estimatedCostUSD)
     }
 
     public func record(actualCostUSD: Double, scope: String) async {

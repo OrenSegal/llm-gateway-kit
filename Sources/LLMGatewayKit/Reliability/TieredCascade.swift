@@ -36,6 +36,14 @@ public enum CascadeEvent: Sendable, Equatable {
     case cancelled(provider: String)
 }
 
+/// One priced provider call, as `TieredCascade.send(onCharge:)` reports it.
+public struct ProviderCharge: Sendable, Equatable {
+    public let provider: String
+    public let modelID: String
+    public let usage: LLMUsage
+    public let costUSD: Double
+}
+
 /// Runs a request down an ordered list of provider tiers — e.g. a cheap/fast
 /// primary model with a stronger/pricier backup — escalating to the next
 /// tier on failure, an open circuit breaker, or (optionally) low confidence.
@@ -97,10 +105,12 @@ public struct TieredCascade: Sendable {
     ///     winner. A call that threw or was cancelled reports nothing, because
     ///     there is no usage to price; a vendor can still bill a cancelled call.
     ///   - onEvent: Called for each `CascadeEvent`.
+    ///   - onCharge: Called next to `onSpend`, with the provider, model id and usage behind the cost.
     public func send(
         _ request: LLMRequest,
         onSpend: @escaping @Sendable (Double) async -> Void = { _ in },
-        onEvent: @escaping @Sendable (CascadeEvent) async -> Void = { _ in }
+        onEvent: @escaping @Sendable (CascadeEvent) async -> Void = { _ in },
+        onCharge: @escaping @Sendable (ProviderCharge) async -> Void = { _ in }
     ) async throws -> LLMResponse {
         var lastError: Error?
         var fallback: LLMResponse?
@@ -120,14 +130,14 @@ public struct TieredCascade: Sendable {
         while index < tiers.count {
             try Task.checkCancellation()
             if let hedgeAfter, index + 1 < tiers.count {
-                let (first, second) = await race(index, hedge: index + 1, after: hedgeAfter, request, onSpend, onEvent)
+                let (first, second) = await race(index, hedge: index + 1, after: hedgeAfter, request, onSpend, onEvent, onCharge)
                 // An accepted leg wins even if the other leg was cancelled for losing.
                 for case .accepted(let response) in [first, second] { return response }
                 for result in [first, second] { _ = try absorb(result) }
                 // A hedge that never started leaves the next tier untried.
                 index += second == .notStarted ? 1 : 2
             } else {
-                if let response = try absorb(await attempt(index, hedged: false, request, onSpend, onEvent)) {
+                if let response = try absorb(await attempt(index, hedged: false, request, onSpend, onEvent, onCharge)) {
                     return response
                 }
                 index += 1
@@ -161,7 +171,8 @@ public struct TieredCascade: Sendable {
 
     private func attempt(
         _ index: Int, hedged: Bool, _ request: LLMRequest,
-        _ onSpend: @Sendable (Double) async -> Void, _ onEvent: @Sendable (CascadeEvent) async -> Void
+        _ onSpend: @Sendable (Double) async -> Void, _ onEvent: @Sendable (CascadeEvent) async -> Void,
+        _ onCharge: @Sendable (ProviderCharge) async -> Void
     ) async -> LegResult {
         let tier = tiers[index]
         let id = tier.provider.identifier
@@ -172,10 +183,9 @@ public struct TieredCascade: Sendable {
         await onEvent(.started(provider: id, hedged: hedged))
         do {
             let response = try await callWithTimeout(tier.provider, request)
-            await onSpend(tier.provider.estimatedCostUSD(
-                inputTokens: response.usage.inputTokens,
-                outputTokens: response.usage.billedOutputTokens
-            ))
+            let cost = tier.provider.cost(of: response.usage)
+            await onSpend(cost)
+            await onCharge(ProviderCharge(provider: id, modelID: response.modelID, usage: response.usage, costUSD: cost))
             await tier.breaker.recordSuccess()
             if let floor = tier.confidenceFloor, let confidence = response.confidence, confidence < floor {
                 // Quality escalation: the provider didn't error, so this is
@@ -222,16 +232,17 @@ public struct TieredCascade: Sendable {
     /// legs are done. A leg that loses the race is cancelled.
     private func race(
         _ index: Int, hedge: Int, after delay: TimeInterval, _ request: LLMRequest,
-        _ onSpend: @escaping @Sendable (Double) async -> Void, _ onEvent: @escaping @Sendable (CascadeEvent) async -> Void
+        _ onSpend: @escaping @Sendable (Double) async -> Void, _ onEvent: @escaping @Sendable (CascadeEvent) async -> Void,
+        _ onCharge: @escaping @Sendable (ProviderCharge) async -> Void
     ) async -> (LegResult, LegResult) {
         let gate = HedgeGate()
         let clock = self.clock
         return await withTaskGroup(of: (Int, LegResult).self) { group in
-            group.addTask { (0, await attempt(index, hedged: false, request, onSpend, onEvent)) }
+            group.addTask { (0, await attempt(index, hedged: false, request, onSpend, onEvent, onCharge)) }
             group.addTask {
                 do { try await clock.sleep(seconds: delay) } catch { return (1, .notStarted) }
                 guard await gate.start() else { return (1, .notStarted) }
-                return (1, await attempt(hedge, hedged: true, request, onSpend, onEvent))
+                return (1, await attempt(hedge, hedged: true, request, onSpend, onEvent, onCharge))
             }
             var results: [LegResult] = [.notStarted, .notStarted]
             while let (leg, result) = await group.next() {

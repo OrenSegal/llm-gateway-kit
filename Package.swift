@@ -9,10 +9,14 @@ let package = Package(
     ],
     products: [
         .library(name: "LLMGatewayKit", targets: ["LLMGatewayKit"]),
+        .library(name: "LLMPricing", targets: ["LLMPricing"]),
     ],
     targets: [
+        // Price table and token counts. Foundation only, so other packages can share it.
+        .target(name: "LLMPricing", path: "Sources/LLMPricing"),
         .target(
             name: "LLMGatewayKit",
+            dependencies: ["LLMPricing"],
             path: "Sources/LLMGatewayKit"
         ),
         .executableTarget(

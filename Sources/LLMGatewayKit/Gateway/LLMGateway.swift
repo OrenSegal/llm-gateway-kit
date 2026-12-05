@@ -25,15 +25,21 @@ public final class LLMGateway: @unchecked Sendable {
     private let cascade: TieredCascade
     private let budget: BudgetEnforcer
     private let auditLogger: CostAuditLogger
+    private let featureDailyCapsUSD: [String: Double]
 
+    /// - Parameter featureDailyCapsUSD: Optional daily caps per feature, keyed
+    ///   by `LLMRequest.taskType`. A call reserves against its feature's cap
+    ///   and the caller's cap in the same way, so a burst cannot pass either.
     public init(
         cascade: TieredCascade,
         budget: BudgetEnforcer,
         gate: (any LLMGate)? = nil,
         semanticCache: SemanticCache? = nil,
         visionCache: VisionCache? = nil,
-        auditLogger: CostAuditLogger = CostAuditLogger()
+        auditLogger: CostAuditLogger = CostAuditLogger(),
+        featureDailyCapsUSD: [String: Double] = [:]
     ) {
+        self.featureDailyCapsUSD = featureDailyCapsUSD
         self.cascade = cascade
         self.budget = budget
         self.gate = gate ?? CompositeLLMGate(gates: [])
@@ -53,7 +59,7 @@ public final class LLMGateway: @unchecked Sendable {
         let scope = cacheScope(for: request)
         let lookup = await semanticCache?.lookupKeepingEmbedding(prompt: request.prompt, scope: scope)
         if let cached = lookup?.response {
-            await auditLogger.log(source: .semanticCache, costUSD: 0)
+            await auditLogger.log(CostAuditLogger.Entry(source: .semanticCache, costUSD: 0, feature: request.taskType))
             return LLMResponse(text: cached, usage: LLMUsage(inputTokens: 0, outputTokens: 0), modelID: "cache")
         }
 
@@ -74,7 +80,7 @@ public final class LLMGateway: @unchecked Sendable {
 
         let scope = cacheScope(for: request)
         if let visionCache, let cached = await visionCache.lookup(image: image, prompt: request.prompt, taskType: scope) {
-            await auditLogger.log(source: .visionCache, costUSD: 0)
+            await auditLogger.log(CostAuditLogger.Entry(source: .visionCache, costUSD: 0, feature: request.taskType))
             return LLMResponse(text: cached, usage: LLMUsage(inputTokens: 0, outputTokens: 0), modelID: "cache")
         }
 
@@ -97,25 +103,46 @@ public final class LLMGateway: @unchecked Sendable {
         guard let reservation = await budget.reserve(estimatedCostUSD: estimatedCost, isAnonymous: isAnonymous) else {
             throw LLMGatewayError.gateDenied(reason: "dailyBudgetExceeded")
         }
+        let feature = request.taskType
+        let featureCap = featureDailyCapsUSD[feature]
+        var featureReservation: BudgetEnforcer.Reservation?
+        if let featureCap {
+            featureReservation = await budget.reserve(estimatedCostUSD: estimatedCost, scope: feature, capUSD: featureCap)
+            if featureReservation == nil {
+                await budget.release(reservation)
+                throw LLMGatewayError.gateDenied(reason: "featureBudgetExceeded:\(feature)")
+            }
+        }
+        let releaseHolds = { [budget] in
+            await budget.release(reservation)
+            if let featureReservation { await budget.release(featureReservation) }
+        }
 
         do {
-            let response = try await cascade.send(request) { [budget, auditLogger] cost in
-                await budget.record(actualCostUSD: cost, isAnonymous: isAnonymous)
-                await auditLogger.log(source: .provider, costUSD: cost)
-            }
-            await budget.release(reservation)
+            let response = try await cascade.send(request, onCharge: { [budget, auditLogger] charge in
+            await budget.record(actualCostUSD: charge.costUSD, isAnonymous: isAnonymous)
+            if featureCap != nil { await budget.record(actualCostUSD: charge.costUSD, scope: feature) }
+            await auditLogger.log(CostAuditLogger.Entry(
+                source: .provider, costUSD: charge.costUSD, feature: feature, provider: charge.provider,
+                modelID: charge.modelID, inputTokens: charge.usage.inputTokens, outputTokens: charge.usage.billedOutputTokens
+            ))
+            })
+            await releaseHolds()
             return response
         } catch {
-            await budget.release(reservation)
+            await releaseHolds()
             throw error
         }
     }
 
     /// Priced at the most expensive tier, because a failure or an open breaker
     /// on a cheaper tier sends the call there. Pricing the hold at the first
-    /// tier let a burst during failover spend several times the cap.
+    /// tier let a burst during failover spend several times the cap. With
+    /// hedging on, one call can pay two tiers, so the hold is the sum of the
+    /// two most expensive.
     private func estimate(inputTokens: Int, outputTokens: Int) -> Double {
-        cascade.tiers.map { $0.provider.estimatedCostUSD(inputTokens: inputTokens, outputTokens: outputTokens) }.max() ?? 0
+        let prices = cascade.tiers.map { $0.provider.estimatedCostUSD(inputTokens: inputTokens, outputTokens: outputTokens) }.sorted(by: >)
+        return cascade.hedgeAfter == nil ? (prices.first ?? 0) : prices.prefix(2).reduce(0, +)
     }
 
     /// Everything besides the prompt and image that changes the answer. The
@@ -123,7 +150,10 @@ public final class LLMGateway: @unchecked Sendable {
     /// known until after the lookup. `description` quotes the strings, so
     /// different values can't join into the same scope.
     private func cacheScope(for request: LLMRequest) -> String {
-        [cascade.tiers.map(\.provider.identifier), [request.taskType], [request.maxOutputTokens.map(String.init) ?? "default"]].description
+        [
+            cascade.tiers.map(\.provider.identifier), [request.taskType],
+            [request.maxOutputTokens.map(String.init) ?? "default"], [request.system ?? ""],
+        ].description
     }
 
     public var auditLog: CostAuditLogger { auditLogger }

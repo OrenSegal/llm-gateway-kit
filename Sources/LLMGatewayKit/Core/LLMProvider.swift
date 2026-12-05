@@ -1,4 +1,5 @@
 import Foundation
+@_exported import LLMPricing
 
 /// Token usage for a single LLM call. Providers report whatever they have.
 /// A field left at zero is priced as zero, so a partial usage payload
@@ -9,14 +10,35 @@ public struct LLMUsage: Sendable, Equatable {
     /// "Thinking"/reasoning tokens some providers bill at the output rate.
     /// Callers that don't have this concept can leave it at zero.
     public let reasoningTokens: Int
+    /// Prompt tokens served from the vendor's prompt cache. Not part of `inputTokens`.
+    public let cacheReadTokens: Int
+    /// Prompt tokens written to the vendor's prompt cache. Not part of `inputTokens`.
+    public let cacheWriteTokens: Int
 
-    public init(inputTokens: Int, outputTokens: Int, reasoningTokens: Int = 0) {
+    public init(inputTokens: Int, outputTokens: Int, reasoningTokens: Int = 0, cacheReadTokens: Int = 0, cacheWriteTokens: Int = 0) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.reasoningTokens = reasoningTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
     }
 
     public var billedOutputTokens: Int { outputTokens + reasoningTokens }
+}
+
+extension TokenCounts {
+    /// `LLMUsage` counts reasoning on top of `outputTokens`; `TokenCounts`
+    /// counts thinking inside `output`. So reasoning joins `output` here and is
+    /// also noted in `thinking`. Cache writes are priced as 5-minute writes.
+    public init(_ usage: LLMUsage) {
+        self.init(
+            input: usage.inputTokens,
+            output: usage.billedOutputTokens,
+            cacheRead: usage.cacheReadTokens,
+            cacheWrite5m: usage.cacheWriteTokens,
+            thinking: usage.reasoningTokens
+        )
+    }
 }
 
 /// A single LLM request. `image` is optional so the same request type covers
@@ -26,12 +48,27 @@ public struct LLMRequest: Sendable, Equatable {
     public let image: Data?
     public let taskType: String
     public let maxOutputTokens: Int?
+    /// Instructions sent as the system prompt by the built-in providers.
+    public let system: String?
+    /// MIME type of `image`, for providers that need it.
+    public let imageMediaType: String
 
-    public init(prompt: String, image: Data? = nil, taskType: String = "default", maxOutputTokens: Int? = nil) {
+    /// - Parameter taskType: The feature this call serves. It separates cached
+    ///   answers, keys per-feature budget caps, and groups cost in `CostAuditLogger`.
+    public init(
+        prompt: String,
+        image: Data? = nil,
+        taskType: String = "default",
+        maxOutputTokens: Int? = nil,
+        system: String? = nil,
+        imageMediaType: String = "image/jpeg"
+    ) {
         self.prompt = prompt
         self.image = image
         self.taskType = taskType
         self.maxOutputTokens = maxOutputTokens
+        self.system = system
+        self.imageMediaType = imageMediaType
     }
 }
 
@@ -68,6 +105,16 @@ public protocol LLMProvider: Sendable {
     func estimatedCostUSD(inputTokens: Int, outputTokens: Int) -> Double
 
     func send(_ request: LLMRequest) async throws -> LLMResponse
+
+    /// What a finished call cost. The default prices input and billed output
+    /// with `estimatedCostUSD`. Providers that know cache prices override it.
+    func cost(of usage: LLMUsage) -> Double
+}
+
+extension LLMProvider {
+    public func cost(of usage: LLMUsage) -> Double {
+        estimatedCostUSD(inputTokens: usage.inputTokens, outputTokens: usage.billedOutputTokens)
+    }
 }
 
 public enum LLMGatewayError: Error, Sendable, Equatable {
