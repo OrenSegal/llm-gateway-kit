@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `LLMPricing` library product: `PricingTable`, `ModelPrice` and `TokenCounts`, Foundation only. `LLMGatewayKit` depends on it and re-exports it.
-  - Built-in prices for Claude and OpenAI models, read from the official price pages on 2026-12-31.
+  - Built-in prices for Claude and OpenAI models, read from the official price pages on 2026-12-31 (`gpt-5` and `gpt-5.3` are no longer listed there and are unverified).
   - `LongPromptRate` and `ModelPrice.longPrompt`: prices that rise with prompt length (Claude Haiku 5.5 above 100,000 prompt tokens, OpenAI above 272,000).
   - `PricingTable.knownPrice(for:)`: `nil` for an id the table does not know. An id matches a row only exactly or with a snapshot date after it, so a newer model never takes an older model's price.
 - `LLMGateway(pricing:)`: when set, each response's actual cost comes from the table, looked up by the response's `modelID`.

@@ -119,7 +119,8 @@ reports, instead of by the provider that sent it.
 
 The built-in table holds standard list prices for Claude and OpenAI models,
 read from the providers' own price pages on 2026-12-31 (the URLs are next to
-the rows in `Pricing.swift`). It covers prices that change with prompt
+the rows in `Pricing.swift`). Two older rows, `gpt-5` and `gpt-5.3`, are no
+longer on OpenAI's page and are unverified. It covers prices that change with prompt
 length: Claude Haiku 5.5 above 100,000 prompt tokens and OpenAI models above
 272,000. Batch, fast mode, data residency and cloud platform prices are not
 modelled.
