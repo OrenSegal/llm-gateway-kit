@@ -113,12 +113,25 @@ happen" logic in one place instead of scattered across call sites.
 
 `LLMPricing` is a separate library product with a per-model price table
 (`PricingTable`) and token counts that include cache reads and writes
-(`TokenCounts`). It uses Foundation only. Pass a table to
-`LLMGateway(pricing:)` and each response is priced by the model id it
-reports, instead of by the provider that sent it. A model id the table does
-not know gets the table's fallback price. The built-in OpenAI
-prices are copied from another open-source table and not checked against
-OpenAI's own price page; override them with `PricingTable.load(from:)`.
+(`TokenCounts`). It uses Foundation only. Pass `PricingTable.builtin`, or
+your own table, to `LLMGateway(pricing:)` and each response is priced by the
+model id it reports, instead of by the provider that sent it.
+
+The built-in table holds standard list prices for Claude and OpenAI models,
+read from the providers' own price pages on 2026-12-31 (the URLs are next to
+the rows in `Pricing.swift`). Two older rows, `gpt-5` and `gpt-5.3`, are no
+longer on OpenAI's page and are unverified. It covers prices that change with prompt
+length: Claude Haiku 5.5 above 100,000 prompt tokens and OpenAI models above
+272,000. Batch, fast mode, data residency and cloud platform prices are not
+modelled.
+
+A model id resolves to a row when it is the row's key, or the key followed by
+a snapshot date: `claude-sonnet-5-5-20261101`, `claude-opus-4-5@20251101` or
+`gpt-5.5-2026-04-23`. Any other id, such as a newer version the table has not
+heard of, never takes an older model's price by accident. It is priced at the
+table's fallback ($4 input and $20 output per million tokens in the built-in
+table), and `knownPrice(for:)` returns `nil` for it, so check that when the
+number matters. Load your own table from JSON with `PricingTable.load(from:)`.
 
 ## Where this came from
 

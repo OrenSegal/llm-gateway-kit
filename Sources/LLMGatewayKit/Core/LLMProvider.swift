@@ -25,6 +25,7 @@ extension TokenCounts {
     /// `LLMUsage` counts reasoning on top of `outputTokens`; `TokenCounts`
     /// counts thinking inside `output`. So reasoning joins `output` here and is
     /// also noted in `thinking`. `LLMUsage` has no cache fields, so those stay zero.
+    // shortcut: long-prompt prices see `inputTokens` only, so a provider that leaves cached tokens out of it is under-priced near the threshold; add cache fields to `LLMUsage` when a provider reports them.
     public init(_ usage: LLMUsage) {
         self.init(input: usage.inputTokens, output: usage.billedOutputTokens, thinking: usage.reasoningTokens)
     }
